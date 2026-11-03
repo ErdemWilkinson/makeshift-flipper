@@ -300,6 +300,19 @@ assume a TP4056 alone provides safe simultaneous charging and operation.
 Keep the battery build separate from the USB-powered firmware bring-up until
 its wiring, protection and current budget are tested.
 
+## How this was made
+
+I used AI coding assistants on this project: to draft and refactor C code,
+to write documentation, and to run the review passes recorded in
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md) and the working notes in `docs/sessions/`.
+The hardware side is mine: choosing the parts, wiring, flashing the C6 and
+testing on the device. The "validated on the device" statements in this
+README mean I ran it on the board. Anything marked as not validated has not
+been run on hardware, whatever the code or the notes say.
+
+`main/main.c` is one large file that mixes UI, radio and state handling.
+Splitting it into modules is planned and has not been done.
+
 ## License
 
 Code in this repository is released under the [MIT License](LICENSE).
