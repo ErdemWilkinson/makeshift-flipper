@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 
+#include "esp_err.h"
 #include "ir_nec.h"
 
 // Brings up RMT RX (on the VS1838B input pin) and RMT TX (on the IR LED
@@ -13,6 +14,7 @@ void ir_driver_init(void);
 // loop, same as buttons_poll().
 bool ir_driver_poll_rx(ir_nec_frame_t *out_frame);
 
-// Blocking: transmits one NEC frame via the IR LED. Returns once the RMT
-// TX has finished sending (typically <70ms for one NEC frame).
-void ir_driver_send(const ir_nec_frame_t *frame);
+// Blocking: transmits one NEC frame via the IR LED. Returns ESP_OK once the
+// RMT TX has finished sending (typically <70ms for one NEC frame), or an
+// ESP-IDF error code without aborting on failure.
+esp_err_t ir_driver_send(const ir_nec_frame_t *frame);

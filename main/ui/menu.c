@@ -206,15 +206,14 @@ void menu_render(const menu_t *menu)
         }
 
         bool is_selected = (idx == menu->selected_index);
+        menu_icon_fn icon = menu->items[idx].icon;
         // A Turkish character occupies two UTF-8 bytes but one display cell.
         char label[DISPLAY_COLS * 4 + 1];
         int n = 0;
         label[n++] = is_selected ? '>' : ' ';
-        // DISPLAY_COLS - 1 usable columns after the cursor char above. If
-        // the label doesn't fit, truncate and show "..." instead of
-        // silently cutting it off mid-word with no indication anything's
-        // missing.
-        int usable = DISPLAY_COLS - 1;
+        // DISPLAY_COLS - 1 usable columns after the cursor char (or
+        // DISPLAY_COLS - 3 when a 16px/2-cell icon sits next to the cursor).
+        int usable = icon ? DISPLAY_COLS - 3 : DISPLAY_COLS - 1;
         const char *source = menu->items[idx].label;
         int label_len = 0;
         for (const unsigned char *p = (const unsigned char *)source; *p; p++) {
@@ -246,7 +245,6 @@ void menu_render(const menu_t *menu)
         }
         label[n] = '\0';
 
-        menu_icon_fn icon = menu->items[idx].icon;
         // With an icon: cursor char, then a 16px icon cell, then the label.
         // Shift the label right by one cell (8px) so it clears the icon; the
         // cursor '>' still sits at the far left. Without an icon: unchanged.

@@ -39,7 +39,7 @@ static bool IRAM_ATTR rx_done_callback(rmt_channel_handle_t channel,
     return woken == pdTRUE;
 }
 
-static void start_next_rx(void)
+static esp_err_t start_next_rx(void)
 {
     rmt_receive_config_t rx_cfg = {
         // NEC's shortest meaningful space is ~562us (bit-0 space); its
@@ -48,7 +48,11 @@ static void start_next_rx(void)
         .signal_range_min_ns = 1000,       // 1us: ignore sub-microsecond glitches
         .signal_range_max_ns = 9000000,    // 9ms: NEC's longest expected space
     };
-    ESP_ERROR_CHECK(rmt_receive(s_rx_channel, s_rx_raw_buf, sizeof(s_rx_raw_buf), &rx_cfg));
+    esp_err_t err = rmt_receive(s_rx_channel, s_rx_raw_buf, sizeof(s_rx_raw_buf), &rx_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "rmt_receive failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 void ir_driver_init(void)
@@ -142,12 +146,15 @@ bool ir_driver_poll_rx(ir_nec_frame_t *out_frame)
 
     bool ok = ir_nec_decode(symbols, count, out_frame);
 
-    start_next_rx();
+    (void)start_next_rx();
     return ok;
 }
 
-void ir_driver_send(const ir_nec_frame_t *frame)
+esp_err_t ir_driver_send(const ir_nec_frame_t *frame)
 {
+    if (s_tx_channel == NULL || s_tx_copy_encoder == NULL || frame == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     ir_raw_symbol_t raw[IR_NEC_MAX_SYMBOLS];
     size_t count = ir_nec_encode(frame, raw);
 
@@ -162,7 +169,15 @@ void ir_driver_send(const ir_nec_frame_t *frame)
     rmt_transmit_config_t tx_cfg = {
         .loop_count = 0,
     };
-    ESP_ERROR_CHECK(rmt_transmit(s_tx_channel, s_tx_copy_encoder, tx_buf,
-                                  count * sizeof(rmt_symbol_word_t), &tx_cfg));
-    ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_tx_channel, pdMS_TO_TICKS(100)));
+    esp_err_t err = rmt_transmit(s_tx_channel, s_tx_copy_encoder, tx_buf,
+                                 count * sizeof(rmt_symbol_word_t), &tx_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "rmt_transmit failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = rmt_tx_wait_all_done(s_tx_channel, pdMS_TO_TICKS(100));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "rmt_tx_wait_all_done failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }

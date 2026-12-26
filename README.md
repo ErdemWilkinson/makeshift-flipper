@@ -73,8 +73,11 @@ cannot run alongside the local AP, a normal scan/connect or BLE discovery in
 this firmware. The local AP also blocks these other radio actions until it
 is stopped.
 Stopping the monitor does not automatically reconnect to the previous Wi-Fi
-network. BLE discovery is passive; the list is not a list of every device on
-your Wi-Fi network.
+network. BLE discovery uses an **active** scan (it emits scan-request packets,
+like a phone); the list is not a list of every device on your Wi-Fi network.
+Active wireless interference features (`captive_portal` and
+`c6_link_bt_spam_start`) are compiled out by default unless
+`CONFIG_MAKESHIFT_LAB_ONLY` is explicitly enabled for authorized lab testing.
 
 ### Passive recon tools (Hacking / Bluetooth)
 
@@ -147,7 +150,7 @@ reference is [WIRING_MAP_RC522.md](WIRING_MAP_RC522.md).
 
 | Firmware assignment | ESP32-C6 GPIO | Wired? |
 | --- | ---: | --- |
-| ST7789 SCK / MOSI / CS / DC / RST / backlight | 18 / 19 / 9 / 8 / 20 / 21 | Yes |
+| ST7789 240×240 LCD (not OLED) SCK / MOSI / CS / DC / RST / backlight | 18 / 19 / 9 / 8 / 20 / 21 | Yes |
 | Joystick UP / DOWN / LEFT / RIGHT | 6 / 11 / 23 / 22 | Yes |
 | A button / B button | 10 / disabled | Yes / no |
 | Battery sense (ADC1_CH3, via a 2:1 divider) | 3 | Sense wiring unverified |

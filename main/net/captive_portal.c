@@ -10,16 +10,48 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_http_server.h"
+#include "freertos/semphr.h"
 #include "lwip/sockets.h"
 
 static const char *TAG = "captive";
 
-// --- Moderator (isim/soyisim) girisi. Kullanici adi = isim, sifre = soyisim.
-#define MOD_USER "erdem"
-#define MOD_PASS "wilkinson"
+// Per-boot random moderator token (no hardcoded credentials).
+static char s_mod_token[33] = {0};
+static SemaphoreHandle_t s_lock = NULL;
+
+static void ensure_lock_and_token(void)
+{
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+    }
+    if (s_mod_token[0] == '\0') {
+        uint8_t raw[16];
+        esp_fill_random(raw, sizeof(raw));
+        static const char hex[] = "0123456789abcdef";
+        for (size_t i = 0; i < sizeof(raw); i++) {
+            s_mod_token[i * 2]     = hex[(raw[i] >> 4) & 0x0F];
+            s_mod_token[i * 2 + 1] = hex[raw[i] & 0x0F];
+        }
+        s_mod_token[32] = '\0';
+        ESP_LOGI(TAG, "Moderator token generated for this boot (len=32)");
+    }
+}
+
+static bool ct_equal(const char *a, const char *b)
+{
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    unsigned char diff = (la != lb) ? 1 : 0;
+    size_t n = la < lb ? la : lb;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
 
 #define AP_SSID_CAPTIVE "Bedava-WiFi"
 #define CAPTIVE_AP_IP    "192.168.4.1"
@@ -48,7 +80,7 @@ static void dns_task(void *arg)
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
         ESP_LOGE(TAG, "DNS socket olusturulamadi");
-        s_dns_task = NULL;
+        if (s_lock && xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { s_dns_task = NULL; xSemaphoreGive(s_lock); }
         vTaskDelete(NULL);
         return;
     }
@@ -59,7 +91,7 @@ static void dns_task(void *arg)
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         ESP_LOGE(TAG, "DNS bind basarisiz");
         close(sock);
-        s_dns_task = NULL;
+        if (s_lock && xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { s_dns_task = NULL; xSemaphoreGive(s_lock); }
         vTaskDelete(NULL);
         return;
     }
@@ -98,7 +130,7 @@ static void dns_task(void *arg)
         sendto(sock, buf, outlen, 0, (struct sockaddr *)&from, flen);
     }
     close(sock);
-    s_dns_task = NULL;
+    if (s_lock && xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { s_dns_task = NULL; xSemaphoreGive(s_lock); }
     vTaskDelete(NULL);
 }
 
@@ -139,6 +171,7 @@ static void html_escape_to(httpd_req_t *req, const char *s)
             case '<': httpd_resp_sendstr_chunk(req, "&lt;"); break;
             case '>': httpd_resp_sendstr_chunk(req, "&gt;"); break;
             case '"': httpd_resp_sendstr_chunk(req, "&quot;"); break;
+            case '\'': httpd_resp_sendstr_chunk(req, "&#39;"); break;
             default: { tmp[0] = *s; tmp[1] = '\0'; httpd_resp_sendstr_chunk(req, tmp); }
         }
     }
@@ -173,11 +206,14 @@ static esp_err_t root_get(httpd_req_t *req)
 static void extract_m(const char *body, char *out, size_t out_cap)
 {
     out[0] = '\0';
-    const char *p = strstr(body, "m=");
-    if (!p) return;
-    if (p != body && *(p - 1) != '&') {
-        // "m=" baska bir alan adinin sonu olabilir; basit kontrol
+    const char *p = body;
+    while ((p = strstr(p, "m=")) != NULL) {
+        if (p == body || *(p - 1) == '&') {
+            break;
+        }
+        p += 2;
     }
+    if (!p) return;
     p += 2;
     size_t o = 0;
     for (; *p && *p != '&' && o + 1 < out_cap; p++) {
@@ -214,17 +250,20 @@ static esp_err_t msg_post(httpd_req_t *req)
     // trim
     char *st = m; while (*st == ' ') st++;
     if (*st) {
-        if (s_msg_count < MSG_KEEP) {
-            strncpy(s_msgs[s_msg_count], st, MSG_MAXLEN);
-            s_msgs[s_msg_count][MSG_MAXLEN] = '\0';
-            s_msg_count++;
-        } else {
-            for (int i = 1; i < MSG_KEEP; i++) strcpy(s_msgs[i - 1], s_msgs[i]);
-            strncpy(s_msgs[MSG_KEEP - 1], st, MSG_MAXLEN);
-            s_msgs[MSG_KEEP - 1][MSG_MAXLEN] = '\0';
+        if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (s_msg_count < MSG_KEEP) {
+                strncpy(s_msgs[s_msg_count], st, MSG_MAXLEN);
+                s_msgs[s_msg_count][MSG_MAXLEN] = '\0';
+                s_msg_count++;
+            } else {
+                for (int i = 1; i < MSG_KEEP; i++) strcpy(s_msgs[i - 1], s_msgs[i]);
+                strncpy(s_msgs[MSG_KEEP - 1], st, MSG_MAXLEN);
+                s_msgs[MSG_KEEP - 1][MSG_MAXLEN] = '\0';
+            }
+            s_msg_total++;
+            xSemaphoreGive(s_lock);
         }
-        s_msg_total++;
-        ESP_LOGI(TAG, "[MESAJ] %s", st);
+        ESP_LOGI(TAG, "[MESAJ] alindi (len=%zu)", strlen(st));
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -243,24 +282,23 @@ static esp_err_t msg_post(httpd_req_t *req)
     return ESP_OK;
 }
 
-// Basic Auth kontrolu: isim (kullanici) + soyisim (sifre).
+// Bearer auth using per-boot random token and constant-time full comparison.
 static bool check_auth(httpd_req_t *req)
 {
+    if (s_mod_token[0] == '\0') return false;
     char hdr[128];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK)
         return false;
-    // "Basic base64(user:pass)" -> beklenen erdem:wilkinson
-    // Kucuk kod: bilinen dogru degeri onceden base64'leyip karsilastiralim.
-    // erdem:wilkinson -> ZXJkZW06d2lsa2luc29u
-    return strstr(hdr, "ZXJkZW06d2lsa2luc29u") != NULL;
+    char expected[48];
+    snprintf(expected, sizeof(expected), "Bearer %s", s_mod_token);
+    return ct_equal(hdr, expected);
 }
 
 static esp_err_t mesajlar_get(httpd_req_t *req)
 {
     if (!check_auth(req)) {
         httpd_resp_set_status(req, "401 Unauthorized");
-        httpd_resp_set_hdr(req, "WWW-Authenticate",
-                           "Basic realm=\"Isim (kullanici) + soyisim (sifre)\"");
+        httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer realm=\"makeshift-lab\"");
         httpd_resp_sendstr(req, "Giris gerekli");
         return ESP_OK;
     }
@@ -273,20 +311,29 @@ static esp_err_t mesajlar_get(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req, "</style></head><body><div class='wrap'>"
         "<div class='card'><h1>Mesajlar<span class='dot'>.</span></h1>"
         "<p class='note' style='opacity:1'>Toplam: ");
+    char snapshot[MSG_KEEP][MSG_MAXLEN + 1];
+    int count = 0;
+    unsigned int total = 0;
+    if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        count = s_msg_count;
+        total = s_msg_total;
+        for (int i = 0; i < count; i++) memcpy(snapshot[i], s_msgs[i], MSG_MAXLEN + 1);
+        xSemaphoreGive(s_lock);
+    }
     char num[16];
-    snprintf(num, sizeof(num), "%u", s_msg_total);
+    snprintf(num, sizeof(num), "%u", total);
     httpd_resp_sendstr_chunk(req, num);
     httpd_resp_sendstr_chunk(req, "</p>");
 
-    if (s_msg_count == 0) {
+    if (count == 0) {
         httpd_resp_sendstr_chunk(req,
             "<p class='note' style='opacity:1'>Henuz mesaj yok.</p>");
     } else {
-        for (int i = s_msg_count - 1; i >= 0; i--) {
+        for (int i = count - 1; i >= 0; i--) {
             httpd_resp_sendstr_chunk(req,
                 "<div style='padding:10px 12px;margin:8px 0;border-radius:10px;"
                 "background:#0d0f14;border:1px solid var(--line);text-align:left'>");
-            html_escape_to(req, s_msgs[i]);
+            html_escape_to(req, snapshot[i]);
             httpd_resp_sendstr_chunk(req, "</div>");
         }
     }
@@ -320,7 +367,12 @@ static esp_err_t redirect_get(httpd_req_t *req)
 // ---------------- baslat / durdur ----------------
 bool captive_portal_start(void)
 {
+#ifndef CONFIG_MAKESHIFT_LAB_ONLY
+    ESP_LOGW(TAG, "captive portal disabled (build with CONFIG_MAKESHIFT_LAB_ONLY for authorized lab use)");
+    return false;
+#else
     if (s_running) return true;
+    ensure_lock_and_token();
 
     if (!c6_link_ap_open_start(AP_SSID_CAPTIVE)) {
         ESP_LOGE(TAG, "acik AP baslatilamadi");
@@ -347,11 +399,24 @@ bool captive_portal_start(void)
     httpd_register_uri_handler(s_httpd, &u_any);
 
     s_dns_run = true;
-    xTaskCreate(dns_task, "captive_dns", 4096, NULL, 5, &s_dns_task);
+    TaskHandle_t created = NULL;
+    if (xTaskCreate(dns_task, "captive_dns", 4096, NULL, 5, &created) != pdPASS) {
+        ESP_LOGE(TAG, "DNS task olusturulamadi");
+        s_dns_run = false;
+        httpd_stop(s_httpd);
+        s_httpd = NULL;
+        c6_link_ap_open_stop();
+        return false;
+    }
+    if (s_lock && xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
+        s_dns_task = created;
+        xSemaphoreGive(s_lock);
+    }
 
     s_running = true;
     ESP_LOGI(TAG, "captive portal basladi: SSID=%s", s_ssid);
     return true;
+#endif
 }
 
 void captive_portal_stop(void)
@@ -359,7 +424,15 @@ void captive_portal_stop(void)
     if (!s_running) return;
     s_dns_run = false;
     // DNS task 1sn timeout ile kendini kapatir.
-    for (int i = 0; i < 20 && s_dns_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    for (int i = 0; i < 20; i++) {
+        bool alive = false;
+        if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+            alive = (s_dns_task != NULL);
+            xSemaphoreGive(s_lock);
+        }
+        if (!alive) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
     if (s_httpd) { httpd_stop(s_httpd); s_httpd = NULL; }
     c6_link_ap_open_stop();
     s_running = false;
@@ -369,4 +442,12 @@ void captive_portal_stop(void)
 
 bool captive_portal_is_running(void) { return s_running; }
 const char *captive_portal_ssid(void) { return s_ssid; }
-unsigned int captive_portal_msg_total(void) { return s_msg_total; }
+unsigned int captive_portal_msg_total(void)
+{
+    unsigned int total = 0;
+    if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        total = s_msg_total;
+        xSemaphoreGive(s_lock);
+    }
+    return total;
+}
